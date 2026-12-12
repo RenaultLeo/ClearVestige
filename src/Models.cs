@@ -78,12 +78,29 @@ namespace ClearVestige
         public bool IsHiveLocalMachine { get; set; }
         public bool Is64BitView { get; set; }
         public bool IsWindowsInstaller { get; set; }
+        public bool IsSystemComponent { get; set; }
+        public bool IsNoRemove { get; set; }
+        public string PackageFullName { get; set; }
+        public string PackageFamilyName { get; set; }
+        public string PackageShortName { get; set; }
         public AppScope Scope { get; set; }
         public string ScopeLabel { get; set; }
 
         public bool HasQuietUninstall
         {
-            get { return !string.IsNullOrWhiteSpace(QuietUninstallString) || IsWindowsInstaller; }
+            get
+            {
+                if (!string.IsNullOrWhiteSpace(QuietUninstallString) || IsWindowsInstaller || Scope == AppScope.WindowsStore)
+                    return true;
+                if (!string.IsNullOrWhiteSpace(UninstallString) &&
+                    UninstallString.IndexOf("--uninstall", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    (UninstallString.IndexOf("--msedge", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     UninstallString.IndexOf("setup.exe", StringComparison.OrdinalIgnoreCase) >= 0))
+                {
+                    return true;
+                }
+                return false;
+            }
         }
 
         public event PropertyChangedEventHandler PropertyChanged;
@@ -91,6 +108,24 @@ namespace ClearVestige
         {
             var handler = PropertyChanged;
             if (handler != null) handler(this, new PropertyChangedEventArgs(name));
+        }
+    }
+
+    public class UninstallExecutionResult
+    {
+        public bool Succeeded { get; set; }
+        public bool RebootRequired { get; set; }
+        public bool CancelledByUser { get; set; }
+        public bool StillInstalled { get; set; }
+        public bool BlockedByWindowsProtection { get; set; }
+        public bool RequiresAdmin { get; set; }
+        public int ExitCode { get; set; }
+        public string StatusMessage { get; set; }
+        public System.Collections.Generic.List<string> Details { get; set; }
+
+        public UninstallExecutionResult()
+        {
+            Details = new System.Collections.Generic.List<string>();
         }
     }
 

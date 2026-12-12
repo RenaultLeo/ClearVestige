@@ -130,8 +130,94 @@ namespace ClearVestige
             Console.WriteLine("Extraction icône application : " + (sampleIcon != null ? "oui" : "non"));
             Console.WriteLine("Icône de l'application chargée : " + (UiTheme.AppIcon != null ? "oui" : "non"));
 
+            // Vérifications dédiées Composants Windows, Microsoft Edge et Microsoft Store (AppX)
+            RunWindowsComponentsSelfChecks();
+
             Console.WriteLine("=== Auto-Test réussi avec succès ! ===");
             return 0;
+        }
+
+        private static void RunWindowsComponentsSelfChecks()
+        {
+            Console.WriteLine("--- Vérification Composants Windows / Edge / Store ---");
+
+            // 1. ParseCommandLine sur Microsoft Edge (interactif vs silencieux)
+            string edgeRaw = "\"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\159.0.4402.55\\Installer\\setup.exe\" --uninstall --msedge --channel=stable --system-level --verbose-logging";
+            string fn, args;
+            UninstallerEngine.ParseCommandLine(edgeRaw, false, false, out fn, out args);
+            if (!fn.EndsWith("setup.exe", StringComparison.OrdinalIgnoreCase) || args.IndexOf("--msedge", StringComparison.OrdinalIgnoreCase) < 0)
+                throw new Exception("Echec ParseCommandLine Edge interactif : " + fn + " | " + args);
+
+            string fnSilent, argsSilent;
+            UninstallerEngine.ParseCommandLine(edgeRaw, true, false, out fnSilent, out argsSilent);
+            if (argsSilent.IndexOf("--force-uninstall", StringComparison.OrdinalIgnoreCase) < 0)
+                throw new Exception("Echec ParseCommandLine Edge silencieux (manque --force-uninstall) : " + argsSilent);
+
+            // 2. Élévation requise pour Edge --system-level
+            var dummyEdge = new InstalledApp { DisplayName = "Microsoft Edge", UninstallString = edgeRaw, IsHiveLocalMachine = true };
+            if (!UninstallerEngine.NeedsElevation(dummyEdge, fn, args))
+                throw new Exception("NeedsElevation doit retourner true pour Microsoft Edge --system-level.");
+            if (!UninstallerEngine.IsMicrosoftEdgeBrowser(dummyEdge))
+                throw new Exception("IsMicrosoftEdgeBrowser doit reconnaître Microsoft Edge.");
+
+            // 3. Développement des variables d'environnement (%SystemRoot% dans OneDriveSetup)
+            string odFn, odArgs;
+            UninstallerEngine.ParseCommandLine("\"%SystemRoot%\\SysWOW64\\OneDriveSetup.exe\" /uninstall", true, false, out odFn, out odArgs);
+            if (odFn.IndexOf("%SystemRoot%", StringComparison.OrdinalIgnoreCase) >= 0)
+                throw new Exception("Variable %SystemRoot% non développée : " + odFn);
+            if (odArgs.IndexOf("/quiet", StringComparison.OrdinalIgnoreCase) >= 0)
+                throw new Exception("OneDriveSetup ne doit pas recevoir /quiet : " + odArgs);
+
+            // 4. Office ClickToRun silencieux
+            string offFn, offArgs;
+            UninstallerEngine.ParseCommandLine("\"C:\\Program Files\\Common Files\\Microsoft Shared\\ClickToRun\\OfficeClickToRun.exe\" scenario=install productstoremove=O365", true, false, out offFn, out offArgs);
+            if (offArgs.IndexOf("DisplayLevel=False", StringComparison.OrdinalIgnoreCase) < 0)
+                throw new Exception("OfficeClickToRun silencieux doit ajouter DisplayLevel=False : " + offArgs);
+
+            // 5. Filtrage Store (sans composants système) : zéro SystemApps, zéro ms-resource:, zéro stub Microsoft.MicrosoftEdge.Stable
+            var storeAppsNormal = AppScanner.ScanInstalledApps(false, true).Where(a => a.Scope == AppScope.WindowsStore).ToList();
+            var storeAppsWithSys = AppScanner.ScanInstalledApps(true, true).Where(a => a.Scope == AppScope.WindowsStore).ToList();
+            Console.WriteLine("Applications Store : {0} standard (désinstallables), {1} avec composants système protégés.", storeAppsNormal.Count, storeAppsWithSys.Count);
+
+            var badSystemApps = storeAppsNormal.Where(a => AppScanner.IsWindowsSystemAppLocation(a.InstallLocation) || a.IsNoRemove).ToList();
+            if (badSystemApps.Count > 0)
+                throw new Exception("Composants SystemApps/protégés fuités dans la liste Store standard : " + badSystemApps[0].DisplayName);
+
+            var badRawRes = storeAppsWithSys.Where(a => (a.DisplayName ?? "").IndexOf("ms-resource:", StringComparison.OrdinalIgnoreCase) >= 0 || (a.DisplayName ?? "").StartsWith("@{")).ToList();
+            if (badRawRes.Count > 0)
+                throw new Exception("Nom ms-resource brut non résolu : " + badRawRes[0].DisplayName);
+
+            var badEdgeStub = storeAppsWithSys.Where(a => (a.PackageShortName ?? "").StartsWith("Microsoft.MicrosoftEdge.", StringComparison.OrdinalIgnoreCase)).ToList();
+            if (badEdgeStub.Count > 0)
+                throw new Exception("Stub Win32 Microsoft.MicrosoftEdge.* ne doit pas être listé comme app Store.");
+
+            // 6. Protection EdgeWebView lors d'un scan de résidus Microsoft Edge
+            var edgeLeftovers = LeftoverScanner.ScanForApp(dummyEdge, ScanDepth.Advanced, AppScanner.ScanInstalledApps(true, true));
+            if (edgeLeftovers.Any(l => (l.Path ?? "").IndexOf("EdgeWebView", StringComparison.OrdinalIgnoreCase) >= 0))
+                throw new Exception("Le scan Edge ne doit JAMAIS proposer EdgeWebView2 !");
+
+            // 7. Classification codes de sortie et erreurs AppX
+            bool blocked, reqAdmin;
+            string appxMsg = UninstallerEngine.TranslateAppxError("0x80073CFA Removal failed: This app is part of Windows", out blocked, out reqAdmin);
+            if (!blocked || string.IsNullOrWhiteSpace(appxMsg))
+                throw new Exception("Traduction HRESULT 0x80073CFA incorrecte.");
+
+            var r3010 = new UninstallExecutionResult { StillInstalled = false };
+            UninstallerEngine.ClassifyWin32Result(dummyEdge, 3010, r3010);
+            if (!r3010.Succeeded || !r3010.RebootRequired)
+                throw new Exception("Code 3010 doit marquer Succeeded + RebootRequired.");
+
+            var r1602 = new UninstallExecutionResult { StillInstalled = true };
+            UninstallerEngine.ClassifyWin32Result(dummyEdge, 1602, r1602);
+            if (r1602.Succeeded || !r1602.CancelledByUser)
+                throw new Exception("Code 1602 doit marquer CancelledByUser et Succeeded=false.");
+
+            var rEdgeFail = new UninstallExecutionResult { StillInstalled = true };
+            UninstallerEngine.ClassifyWin32Result(dummyEdge, 532, rEdgeFail);
+            if (rEdgeFail.Succeeded || !rEdgeFail.BlockedByWindowsProtection)
+                throw new Exception("Edge bloqué (Code 532, StillInstalled=true) doit marquer Succeeded=false et BlockedByWindowsProtection=true.");
+
+            Console.WriteLine("  - ParseCommandLine (Edge, OneDrive, Office, MSI), élévation UAC, filtrage Store/SystemApps, protection EdgeWebView et codes de sortie : OK !");
         }
     }
 }

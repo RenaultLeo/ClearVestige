@@ -1,6 +1,9 @@
-# Sauvegardes locales du Registre générées à l'exécution (contiennent des clés propres à la machine)
+# Sauvegardes locales du Registre et rapports générés à l'exécution (contiennent des données propres à la machine)
 Backups/
 *.reg
+ClearVestige_Rapport_*.html
+ClearVestige_Reinstall_*.ps1
+Applications_Installees_*.csv
 
 # Fichiers temporaires de compilation et anciens binaires
 *.old.exe

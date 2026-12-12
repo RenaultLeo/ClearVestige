@@ -1395,7 +1395,8 @@ namespace ClearVestige
             }
             else
             {
-                _txtSelectedAppTitle.Text = string.Format("{0} ({1})", app.DisplayName, app.DisplayVersion);
+                string protBadge = app.IsNoRemove ? Loc.T("  [⚠️ Protégé par Windows]", "  [⚠️ Windows Protected]") : "";
+                _txtSelectedAppTitle.Text = string.Format("{0} ({1}){2}", app.DisplayName, app.DisplayVersion, protBadge);
                 _txtSelectedAppDetails.Text = string.Format("Clé : {0}   |   Commande : {1}",
                     app.RegistryKeyPath,
                     string.IsNullOrWhiteSpace(app.UninstallString) ? app.QuietUninstallString : app.UninstallString);

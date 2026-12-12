@@ -452,6 +452,18 @@ namespace ClearVestige
             InstalledApp currentApp,
             List<InstalledApp> allInstalledApps)
         {
+            // Protéger EdgeWebView2 Runtime et DevToolsClient lorsqu'on désinstalle le navigateur Microsoft Edge
+            // (WebView2 est un composant distinct requis par de nombreuses applications Windows 11)
+            if (currentApp != null && UninstallerEngine.IsMicrosoftEdgeBrowser(currentApp))
+            {
+                items.RemoveAll(item =>
+                {
+                    string p = item.Path ?? "";
+                    return p.IndexOf("EdgeWebView", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                           p.IndexOf("MicrosoftEdgeDevToolsClient", StringComparison.OrdinalIgnoreCase) >= 0;
+                });
+            }
+
             if (allInstalledApps != null && allInstalledApps.Count > 0)
             {
                 items.RemoveAll(item =>

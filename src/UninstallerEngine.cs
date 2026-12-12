@@ -314,6 +314,141 @@ namespace ClearVestige
         }
 
         /// <summary>
+        /// Prépare proprement une application avant sa désinstallation officielle (fermeture des processus
+        /// et services propres à l'application, y compris les compagnons Edge/OneDrive/Store, sans jamais toucher aux processus système Windows).
+        /// </summary>
+        public static int PrepareAppForUninstall(InstalledApp app, List<string> logs = null)
+        {
+            if (app == null) return 0;
+
+            int killed = 0;
+            if (!string.IsNullOrWhiteSpace(app.InstallLocation) &&
+                !AppScanner.IsProtectedSystemDirectory(app.InstallLocation) &&
+                !AppScanner.IsWindowsSystemAppLocation(app.InstallLocation))
+            {
+                killed += StopServicesAndKillProcessesForPaths(new[] { app.InstallLocation }, logs, false);
+            }
+
+            // Cas spécifique Microsoft Edge : arrêter ses processus/services compagnons (msedge, EdgeUpdate)
+            // afin que setup.exe --uninstall ne soit pas bloqué par le "Démarrage rapide" ou EdgeUpdate.
+            if (IsMicrosoftEdgeBrowser(app))
+            {
+                string[] edgeProcs = new[] { "msedge", "msedge_proxy", "pwahelper", "MicrosoftEdgeUpdate", "elevation_service" };
+                killed += KillProcessesByExactName(edgeProcs, logs);
+
+                if (IsRunningAsAdmin())
+                {
+                    string[] edgeServices = new[] { "edgeupdate", "edgeupdatem", "MicrosoftEdgeElevationService" };
+                    foreach (var svc in edgeServices)
+                    {
+                        RunCommandSilent("sc.exe", string.Format("stop \"{0}\"", svc), 4000);
+                        WaitForServiceStopped(svc, 2500);
+                    }
+                    if (logs != null)
+                        logs.Add("[Préparation Edge] Processus Edge/EdgeUpdate et services associés mis en pause.");
+                }
+            }
+            else if (IsMicrosoftOneDrive(app))
+            {
+                string[] oneDriveProcs = new[] { "OneDrive", "OneDriveStandaloneUpdater", "FileCoAuth" };
+                killed += KillProcessesByExactName(oneDriveProcs, logs);
+            }
+
+            return killed;
+        }
+
+        private static int KillProcessesByExactName(IEnumerable<string> processNames, List<string> logs)
+        {
+            if (processNames == null) return 0;
+            var targetSet = new HashSet<string>(processNames, StringComparer.OrdinalIgnoreCase);
+            var protectedNames = GetProtectedSystemProcessNames();
+            int currentPid = Process.GetCurrentProcess().Id;
+            int killed = 0;
+
+            foreach (var proc in Process.GetProcesses())
+            {
+                try
+                {
+                    if (proc.Id == currentPid || proc.Id <= 4) continue;
+                    string pName = proc.ProcessName ?? "";
+                    if (!targetSet.Contains(pName)) continue;
+                    if (IsSystemOrProtectedProcess(proc, protectedNames)) continue;
+
+                    bool closed = false;
+                    try
+                    {
+                        if (proc.CloseMainWindow())
+                            closed = proc.WaitForExit(800);
+                    }
+                    catch { }
+
+                    if (!closed && !proc.HasExited)
+                    {
+                        proc.Kill();
+                        proc.WaitForExit(3000);
+                    }
+                    killed++;
+                    if (logs != null)
+                        logs.Add(string.Format("[Processus arrêté] {0} (PID {1})", pName, proc.Id));
+                }
+                catch { }
+                finally
+                {
+                    try { proc.Dispose(); } catch { }
+                }
+            }
+            return killed;
+        }
+
+        public static bool IsMicrosoftEdgeBrowser(InstalledApp app)
+        {
+            if (app == null) return false;
+            string name = app.DisplayName ?? "";
+            string cmd = app.UninstallString ?? "";
+            bool isWebView = name.IndexOf("WebView", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                             cmd.IndexOf("--msedgewebview", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (isWebView) return false;
+
+            return string.Equals(name.Trim(), "Microsoft Edge", StringComparison.OrdinalIgnoreCase) ||
+                   cmd.IndexOf("--msedge", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        public static bool IsMicrosoftEdgeWebView(InstalledApp app)
+        {
+            if (app == null) return false;
+            string name = app.DisplayName ?? "";
+            string cmd = app.UninstallString ?? "";
+            return name.IndexOf("Edge WebView", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   cmd.IndexOf("--msedgewebview", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        public static bool IsMicrosoftOneDrive(InstalledApp app)
+        {
+            if (app == null) return false;
+            string name = app.DisplayName ?? "";
+            string cmd = app.UninstallString ?? "";
+            return name.IndexOf("OneDrive", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   cmd.IndexOf("OneDriveSetup", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        public static bool OpenWindowsInstalledAppsSettings()
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = "ms-settings:appsfeatures",
+                    UseShellExecute = true
+                });
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
         /// Arrête les services Windows associés, ferme proprement puis tue les processus exécutés depuis les dossiers cibles
         /// et utilise l'API Windows Restart Manager (rstrtmgr.dll) pour libérer les fichiers verrouillés.
         /// </summary>
@@ -685,18 +820,43 @@ namespace ClearVestige
         }
 
         /// <summary>
-        /// Lance le désinstallateur officiel de l'application et attend sa fin
+        /// Lance le désinstallateur officiel de l'application et attend sa fin (wrapper simple).
         /// </summary>
         public static bool RunOfficialUninstaller(InstalledApp app, bool silentMode, out string statusMessage)
         {
+            var res = RunOfficialUninstallerDetailed(app, silentMode);
+            statusMessage = res.StatusMessage;
+            return res.Succeeded;
+        }
+
+        /// <summary>
+        /// Exécute la désinstallation officielle avec prise en charge dédiée des applications Windows Store (AppX/Provisioned),
+        /// de Microsoft Edge / Chromium (élévation UAC, réparation de chemin, --force-uninstall, fallback winget officiel),
+        /// et vérification réelle des codes de sortie et de la disparition effective de l'application.
+        /// </summary>
+        public static UninstallExecutionResult RunOfficialUninstallerDetailed(InstalledApp app, bool silentMode)
+        {
+            var result = new UninstallExecutionResult();
+            if (app == null)
+            {
+                result.StatusMessage = "Application invalide.";
+                return result;
+            }
+
+            // 1. Flux dédié Microsoft Store / AppX (capture stdout/stderr, -AllUsers, ProvisionedPackage, codes HRESULT)
+            if (app.Scope == AppScope.WindowsStore)
+            {
+                return RunStoreAppUninstaller(app, silentMode);
+            }
+
             string rawCmd = silentMode && !string.IsNullOrWhiteSpace(app.QuietUninstallString)
                 ? app.QuietUninstallString
                 : app.UninstallString;
 
             if (string.IsNullOrWhiteSpace(rawCmd))
             {
-                statusMessage = "Aucune commande de désinstallation trouvée dans le registre.";
-                return false;
+                result.StatusMessage = "Aucune commande de désinstallation trouvée dans le registre.";
+                return result;
             }
 
             try
@@ -705,45 +865,631 @@ namespace ClearVestige
                 string arguments;
                 ParseCommandLine(rawCmd, silentMode, app.IsWindowsInstaller, out fileName, out arguments);
 
-                // Enregistrer les processus existants avant le lancement pour détecter les sous-processus (ex: unins000.exe qui se copie dans %TEMP% et se ferme immédiatement)
-                var baselinePids = new HashSet<int>();
-                foreach (var p in Process.GetProcesses())
+                // Réparer automatiquement un chemin setup.exe périmé (Edge / EdgeWebView / Chrome après mise à jour)
+                string repairedExe = ResolveLatestChromiumSetupExe(fileName);
+                if (!string.IsNullOrWhiteSpace(repairedExe) && !string.Equals(repairedExe, fileName, StringComparison.OrdinalIgnoreCase))
                 {
-                    try { baselinePids.Add(p.Id); } catch { }
-                    finally { try { p.Dispose(); } catch { } }
+                    result.Details.Add(string.Format("[Chemin actualisé] {0} -> {1}", fileName, repairedExe));
+                    fileName = repairedExe;
                 }
 
-                var psi = new ProcessStartInfo
+                // Vérifier que l'exécutable existe (pour un chemin absolu)
+                if (Path.IsPathRooted(fileName) && !File.Exists(fileName))
                 {
-                    FileName = fileName,
-                    Arguments = arguments,
-                    UseShellExecute = true
-                };
+                    result.ExitCode = 2;
+                    result.StillInstalled = AppScanner.IsAppStillInstalled(app);
+                    result.StatusMessage = string.Format("Désinstallateur introuvable sur le disque : {0}", fileName);
+                    return result;
+                }
 
+                bool needRunAs = !IsRunningAsAdmin() && NeedsElevation(app, fileName, arguments);
+                if (needRunAs)
+                {
+                    result.Details.Add("[Élévation UAC] Droits Administrateur demandés pour ce composant système.");
+                }
+
+                bool isEdgeOrChromium = IsChromiumSetupCommand(fileName, arguments);
+                int exitCode;
+                bool launchCancelled;
+                string launchErr;
+
+                bool launched = ExecuteProcessAndWait(app, fileName, arguments, needRunAs, out exitCode, out launchCancelled, out launchErr);
+                if (!launched)
+                {
+                    result.ExitCode = exitCode;
+                    result.CancelledByUser = launchCancelled;
+                    result.StillInstalled = AppScanner.IsAppStillInstalled(app);
+                    result.StatusMessage = launchErr;
+                    return result;
+                }
+
+                result.ExitCode = exitCode;
+                result.StillInstalled = AppScanner.IsAppStillInstalled(app);
+
+                // 2. Relance officielle Microsoft Edge / Chromium avec --force-uninstall si le 1er essai n'a pas retiré l'appli
+                if (isEdgeOrChromium &&
+                    result.StillInstalled &&
+                    exitCode != 1602 && exitCode != 1223 &&
+                    arguments.IndexOf("--force-uninstall", StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    result.Details.Add(string.Format(
+                        "[Edge/Chromium] setup.exe s'est terminé (Code {0}) mais l'application est toujours présente — nouvelle tentative officielle avec --force-uninstall...",
+                        exitCode));
+
+                    PrepareAppForUninstall(app, result.Details);
+                    string forcedArgs = (arguments + " --force-uninstall").Trim();
+                    int retryExitCode;
+                    bool retryCancelled;
+                    string retryErr;
+
+                    if (ExecuteProcessAndWait(app, fileName, forcedArgs, needRunAs, out retryExitCode, out retryCancelled, out retryErr))
+                    {
+                        exitCode = retryExitCode;
+                        result.ExitCode = exitCode;
+                        result.StillInstalled = AppScanner.IsAppStillInstalled(app);
+                        result.Details.Add(string.Format("[Edge/Chromium] Tentative --force-uninstall terminée (Code {0}).", exitCode));
+                    }
+                    else if (retryCancelled)
+                    {
+                        result.CancelledByUser = true;
+                        result.StatusMessage = retryErr;
+                        return result;
+                    }
+                }
+
+                // 3. Fallback officiel Microsoft WinGet pour Microsoft Edge si setup.exe a été bloqué par Windows 11
+                if (IsMicrosoftEdgeBrowser(app) && result.StillInstalled && exitCode != 1602 && exitCode != 1223)
+                {
+                    if (TryWingetUninstall("Microsoft.Edge", silentMode, result.Details))
+                    {
+                        System.Threading.Thread.Sleep(1500);
+                        result.StillInstalled = AppScanner.IsAppStillInstalled(app);
+                    }
+                }
+
+                ClassifyWin32Result(app, exitCode, result);
+                return result;
+            }
+            catch (Exception ex)
+            {
+                result.StillInstalled = AppScanner.IsAppStillInstalled(app);
+                result.StatusMessage = "Erreur lors du lancement du désinstallateur : " + ex.Message;
+                return result;
+            }
+        }
+
+        private static bool ExecuteProcessAndWait(
+            InstalledApp app,
+            string fileName,
+            string arguments,
+            bool useRunAs,
+            out int exitCode,
+            out bool cancelledByUser,
+            out string errorMessage)
+        {
+            exitCode = -1;
+            cancelledByUser = false;
+            errorMessage = null;
+
+            var baselinePids = new HashSet<int>();
+            foreach (var p in Process.GetProcesses())
+            {
+                try { baselinePids.Add(p.Id); } catch { }
+                finally { try { p.Dispose(); } catch { } }
+            }
+
+            var psi = new ProcessStartInfo
+            {
+                FileName = fileName,
+                Arguments = arguments ?? "",
+                UseShellExecute = true
+            };
+            if (useRunAs)
+            {
+                psi.Verb = "runas";
+            }
+
+            try
+            {
                 using (var proc = Process.Start(psi))
                 {
                     if (proc != null)
                     {
                         proc.WaitForExit();
-                        int exitCode = proc.ExitCode;
-
-                        // Attendre les éventuels sous-processus de désinstallation (NSIS, InnoSetup, InstallShield dans %TEMP% ou le dossier d'installation)
-                        WaitForSpawnedUninstallerProcesses(app, baselinePids);
-
-                        statusMessage = string.Format("Désinstallateur terminé (Code de sortie : {0}).", exitCode);
-                        return true;
+                        exitCode = proc.ExitCode;
+                    }
+                    else
+                    {
+                        exitCode = 0;
                     }
                 }
 
                 WaitForSpawnedUninstallerProcesses(app, baselinePids);
-                statusMessage = "Le processus de désinstallation est terminé.";
                 return true;
+            }
+            catch (System.ComponentModel.Win32Exception wex)
+            {
+                exitCode = wex.NativeErrorCode;
+                if (wex.NativeErrorCode == 1223)
+                {
+                    cancelledByUser = true;
+                    errorMessage = "Élévation Administrateur (UAC) annulée par l'utilisateur.";
+                }
+                else
+                {
+                    errorMessage = string.Format("Erreur Windows ({0}) lors du lancement : {1}", wex.NativeErrorCode, wex.Message);
+                }
+                return false;
             }
             catch (Exception ex)
             {
-                statusMessage = "Erreur lors du lancement du désinstallateur : " + ex.Message;
+                errorMessage = "Erreur lors du lancement du désinstallateur : " + ex.Message;
                 return false;
             }
+        }
+
+        public static void ClassifyWin32Result(InstalledApp app, int exitCode, UninstallExecutionResult result)
+        {
+            if (result == null) return;
+            result.ExitCode = exitCode;
+
+            // Succès explicite avec redémarrage requis
+            if (exitCode == 3010 || exitCode == 1641)
+            {
+                result.Succeeded = true;
+                result.RebootRequired = true;
+                result.StatusMessage = string.Format("Désinstallation réussie (Code {0} — redémarrage Windows requis pour finaliser).", exitCode);
+                return;
+            }
+
+            // Déjà désinstallé dans la base MSI
+            if (exitCode == 1605)
+            {
+                result.Succeeded = true;
+                result.StillInstalled = false;
+                result.StatusMessage = "Produit déjà absent de Windows Installer (Code 1605) — les résidus peuvent être nettoyés.";
+                return;
+            }
+
+            // Annulation explicite par l'utilisateur
+            if (exitCode == 1602 || exitCode == 1223)
+            {
+                result.Succeeded = false;
+                result.CancelledByUser = true;
+                result.StatusMessage = string.Format("Désinstallation annulée par l'utilisateur (Code {0}).", exitCode);
+                return;
+            }
+
+            // Autre installation en cours
+            if (exitCode == 1618)
+            {
+                result.Succeeded = false;
+                result.StatusMessage = "Une autre installation/désinstallation Windows est déjà en cours (Code 1618). Patientez puis réessayez.";
+                return;
+            }
+
+            // Accès refusé
+            if (exitCode == 5 || exitCode == 740)
+            {
+                result.Succeeded = false;
+                result.RequiresAdmin = true;
+                result.StatusMessage = string.Format("Accès refusé (Code {0}) — relancez ClearVestige en mode Administrateur.", exitCode);
+                return;
+            }
+
+            // Interdit par stratégie système
+            if (exitCode == 1625)
+            {
+                result.Succeeded = false;
+                result.BlockedByWindowsProtection = true;
+                result.StatusMessage = "Désinstallation interdite par une stratégie système Windows (Code 1625).";
+                return;
+            }
+
+            // Si l'application a effectivement disparu du Registre Windows -> succès réel !
+            if (!result.StillInstalled)
+            {
+                result.Succeeded = true;
+                result.StatusMessage = exitCode == 0
+                    ? "Désinstallation officielle réussie (Code de sortie : 0)."
+                    : string.Format("Application désinstallée avec succès (Code de sortie : {0}).", exitCode);
+                return;
+            }
+
+            // L'application est TOUJOURS installée ! Ne jamais mentir en retournant Succeeded = true.
+            result.Succeeded = false;
+
+            if (IsMicrosoftEdgeBrowser(app) || IsMicrosoftEdgeWebView(app))
+            {
+                result.BlockedByWindowsProtection = true;
+                if (!IsRunningAsAdmin())
+                {
+                    result.RequiresAdmin = true;
+                    result.StatusMessage = string.Format(
+                        "Échec de la désinstallation de {0} (Code {1}) : droits Administrateur requis ou composant protégé par Windows.",
+                        app.DisplayName, exitCode);
+                }
+                else if (IsMicrosoftEdgeWebView(app))
+                {
+                    result.StatusMessage = string.Format(
+                        "{0} est un composant système requis par Windows 11 (NoRemove=1, Code {1}) et bloque sa désinstallation directe.",
+                        app.DisplayName, exitCode);
+                }
+                else
+                {
+                    result.StatusMessage = string.Format(
+                        "Windows a bloqué la désinstallation CLI de Microsoft Edge (Code {0}). Sur Windows 11 (UE/EEE), utilisez le bouton « Paramètres Windows » pour le désinstaller nativement.",
+                        exitCode);
+                }
+                return;
+            }
+
+            if (app != null && app.IsNoRemove)
+            {
+                result.BlockedByWindowsProtection = true;
+                result.StatusMessage = string.Format(
+                    "Composant protégé par Windows (NoRemove=1, Code {0}) : l'application est toujours installée.",
+                    exitCode);
+                return;
+            }
+
+            if (exitCode == 0)
+            {
+                result.StatusMessage = "Le désinstallateur s'est fermé (Code 0) mais l'application est toujours installée (désinstallation annulée ou bloquée).";
+            }
+            else
+            {
+                result.StatusMessage = string.Format("Échec du désinstallateur officiel (Code de sortie : {0}) — l'application est toujours installée.", exitCode);
+            }
+        }
+
+        private static UninstallExecutionResult RunStoreAppUninstaller(InstalledApp app, bool silentMode)
+        {
+            var result = new UninstallExecutionResult();
+
+            string fullName = !string.IsNullOrWhiteSpace(app.PackageFullName) ? app.PackageFullName : (app.RegistrySubKeyName ?? "");
+            string shortName = !string.IsNullOrWhiteSpace(app.PackageShortName)
+                ? app.PackageShortName
+                : (fullName.IndexOf('_') > 0 ? fullName.Split('_')[0] : fullName);
+
+            if (string.IsNullOrWhiteSpace(fullName) && string.IsNullOrWhiteSpace(shortName))
+            {
+                result.StatusMessage = "Identifiant de package Microsoft Store introuvable.";
+                return result;
+            }
+
+            // Avertir explicitement si c'est un composant système WindowsApps/SystemApps marqué non supprimable
+            if (AppScanner.IsWindowsSystemAppLocation(app.InstallLocation))
+            {
+                result.BlockedByWindowsProtection = true;
+                result.StillInstalled = true;
+                result.StatusMessage = "Composant cœur Windows (C:\\Windows\\SystemApps) protégé par le système : Windows interdit sa désinstallation.";
+                result.Details.Add("[Protection Windows] Les composants dans SystemApps (ShellExperienceHost, StartMenu, FilePicker, etc.) sont marqués NonRemovable par Windows.");
+                return result;
+            }
+
+            try
+            {
+                string safeFull = fullName.Replace("'", "''");
+                string safeShort = shortName.Replace("'", "''");
+                bool isAdmin = IsRunningAsAdmin();
+
+                // Script PowerShell officiel : Remove-AppxPackage (utilisateur + -AllUsers si Admin) + Remove-AppxProvisionedPackage (si Admin)
+                var sb = new StringBuilder();
+                sb.Append("$ErrorActionPreference = 'Continue'; ");
+                sb.Append("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ");
+                sb.AppendFormat("$full = '{0}'; $short = '{1}'; $lastErr = ''; $removedAny = $false; ", safeFull, safeShort);
+                sb.Append("try { $pkgs = @(Get-AppxPackage -Name $short -ErrorAction Stop) } catch { $pkgs = @(); $lastErr = $_.Exception.Message }; ");
+                sb.Append("if ($pkgs.Count -eq 0 -and $full -and -not $lastErr) { try { Remove-AppxPackage -Package $full -ErrorAction Stop; $removedAny = $true; Write-Output ('REMOVED_USER:' + $full) } catch { $lastErr = $_.Exception.Message } } ");
+                sb.Append("else { foreach ($p in $pkgs) { try { Remove-AppxPackage -Package $p.PackageFullName -ErrorAction Stop; $removedAny = $true; Write-Output ('REMOVED_USER:' + $p.PackageFullName) } catch { $lastErr = $_.Exception.Message } } }; ");
+
+                if (isAdmin)
+                {
+                    sb.Append("$allPkgs = @(Get-AppxPackage -AllUsers -Name $short -ErrorAction SilentlyContinue); ");
+                    sb.Append("foreach ($ap in $allPkgs) { try { Remove-AppxPackage -Package $ap.PackageFullName -AllUsers -ErrorAction Stop; $removedAny = $true; Write-Output ('REMOVED_ALLUSERS:' + $ap.PackageFullName) } catch { if (-not $lastErr) { $lastErr = $_.Exception.Message } } }; ");
+                    sb.Append("$prov = @(Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -eq $short -or $_.PackageName -eq $full }); ");
+                    sb.Append("foreach ($pp in $prov) { try { Remove-AppxProvisionedPackage -Online -PackageName $pp.PackageName -ErrorAction Stop | Out-Null; Write-Output ('REMOVED_PROVISIONED:' + $pp.PackageName) } catch { } }; ");
+                }
+
+                sb.Append("try { $remaining = @(Get-AppxPackage -Name $short -ErrorAction Stop); ");
+                sb.Append("if ($remaining.Count -eq 0 -and ($removedAny -or -not $lastErr)) { Write-Output 'STATE:REMOVED'; exit 0 } ");
+                sb.Append("else { if ($lastErr) { [Console]::Error.WriteLine($lastErr) }; Write-Output 'STATE:STILL_PRESENT'; exit 1 } } ");
+                sb.Append("catch { if (-not $lastErr) { $lastErr = $_.Exception.Message }; [Console]::Error.WriteLine($lastErr); Write-Output 'STATE:QUERY_ERROR'; exit 1 }");
+
+                string stdout = "";
+                string stderr = "";
+                int exitCode = RunPowerShellCaptured(sb.ToString(), 90000, out stdout, out stderr);
+                result.ExitCode = exitCode;
+
+                if (!string.IsNullOrWhiteSpace(stdout))
+                {
+                    foreach (var line in stdout.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        if (line.StartsWith("REMOVED_USER:"))
+                            result.Details.Add("[AppX] Package supprimé pour l'utilisateur : " + line.Substring("REMOVED_USER:".Length));
+                        else if (line.StartsWith("REMOVED_ALLUSERS:"))
+                            result.Details.Add("[AppX] Package supprimé pour tous les utilisateurs : " + line.Substring("REMOVED_ALLUSERS:".Length));
+                        else if (line.StartsWith("REMOVED_PROVISIONED:"))
+                            result.Details.Add("[AppX Provisioned] Image système retirée (évite la réinstallation auto) : " + line.Substring("REMOVED_PROVISIONED:".Length));
+                    }
+                }
+
+                if (exitCode == 0 && stdout.IndexOf("STATE:REMOVED", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    result.Succeeded = true;
+                    result.StillInstalled = false;
+                    result.StatusMessage = isAdmin
+                        ? "Application Microsoft Store désinstallée avec succès (utilisateur + provisionnement Windows)."
+                        : "Application Microsoft Store désinstallée avec succès pour cet utilisateur.";
+                    return result;
+                }
+
+                bool blockedByWin;
+                bool requiresAdmin;
+                string friendlyErr = TranslateAppxError(stderr, out blockedByWin, out requiresAdmin);
+                if (!string.IsNullOrWhiteSpace(stderr))
+                    result.Details.Add("[AppX Détail] " + stderr.Trim());
+
+                // Si non protégé par Windows, tenter le fallback officiel winget (PackageFamilyName)
+                if (!blockedByWin && !app.IsNoRemove && !string.IsNullOrWhiteSpace(app.PackageFamilyName))
+                {
+                    if (TryWingetUninstall(app.PackageFamilyName, silentMode, result.Details))
+                    {
+                        System.Threading.Thread.Sleep(1500);
+                        if (!AppScanner.IsAppStillInstalled(app))
+                        {
+                            result.Succeeded = true;
+                            result.StillInstalled = false;
+                            result.StatusMessage = "Application Microsoft Store désinstallée avec succès via WinGet officiel.";
+                            return result;
+                        }
+                    }
+                }
+
+                result.StillInstalled = AppScanner.IsAppStillInstalled(app);
+                if (!result.StillInstalled)
+                {
+                    result.Succeeded = true;
+                    result.StatusMessage = "Application Microsoft Store désinstallée avec succès.";
+                    return result;
+                }
+
+                result.Succeeded = false;
+                result.BlockedByWindowsProtection = blockedByWin || app.IsNoRemove;
+                result.RequiresAdmin = requiresAdmin || (!isAdmin && !blockedByWin);
+                result.StatusMessage = !string.IsNullOrWhiteSpace(friendlyErr)
+                    ? friendlyErr
+                    : (isAdmin
+                        ? "Windows n'a pas autorisé la suppression de ce package Store (composant protégé ou dépendance système)."
+                        : "Échec de la suppression du package Store — essayez en mode Administrateur.");
+                return result;
+            }
+            catch (Exception ex)
+            {
+                result.StillInstalled = true;
+                result.StatusMessage = "Erreur lors de la désinstallation du package Store : " + ex.Message;
+                return result;
+            }
+        }
+
+        public static string TranslateAppxError(string rawError, out bool blockedByWindows, out bool requiresAdmin)
+        {
+            blockedByWindows = false;
+            requiresAdmin = false;
+            if (string.IsNullOrWhiteSpace(rawError)) return null;
+
+            string err = rawError.Trim();
+            if (err.IndexOf("0x80073CFA", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                err.IndexOf("part of Windows", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                err.IndexOf("fait partie de Windows", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                err.IndexOf("NonRemovable", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                blockedByWindows = true;
+                return "Protégé par Windows (0x80073CFA) : ce composant fait partie du cœur de Windows et ne peut pas être désinstallé.";
+            }
+
+            if (err.IndexOf("0x80073CF3", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                err.IndexOf("dependency", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                err.IndexOf("dépendance", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                blockedByWindows = true;
+                return "Bloqué par dépendance (0x80073CF3) : d'autres applications Windows dépendent encore de ce package.";
+            }
+
+            if (err.IndexOf("0x80073D02", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                err.IndexOf("currently in use", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                err.IndexOf("en cours d'utilisation", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return "Application en cours d'utilisation (0x80073D02) : fermez toutes ses fenêtres/tâches en arrière-plan puis réessayez.";
+            }
+
+            if (err.IndexOf("0x80070005", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                err.IndexOf("Access is denied", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                err.IndexOf("Accès refusé", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                err.IndexOf("UnauthorizedAccess", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                requiresAdmin = true;
+                return "Accès refusé (0x80070005) : relancez ClearVestige en mode Administrateur.";
+            }
+
+            if (err.IndexOf("0x80073CF1", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                requiresAdmin = !IsRunningAsAdmin();
+                return "Package introuvable pour cet utilisateur (0x80073CF1) : essayez en mode Administrateur pour supprimer tous les profils.";
+            }
+
+            string firstLine = err.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? err;
+            if (firstLine.Length > 200) firstLine = firstLine.Substring(0, 200) + "...";
+            return "Erreur Windows AppX : " + firstLine;
+        }
+
+        private static int RunPowerShellCaptured(string script, int timeoutMs, out string stdout, out string stderr)
+        {
+            stdout = "";
+            stderr = "";
+            try
+            {
+                string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
+                var psi = new ProcessStartInfo
+                {
+                    FileName = "powershell.exe",
+                    Arguments = "-NoProfile -ExecutionPolicy Bypass -EncodedCommand " + encoded,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    StandardOutputEncoding = Encoding.UTF8,
+                    StandardErrorEncoding = Encoding.UTF8
+                };
+                using (var proc = Process.Start(psi))
+                {
+                    if (proc == null) return -1;
+                    string outBuf = "";
+                    string errBuf = "";
+                    var tOut = System.Threading.Tasks.Task.Run(() => { outBuf = proc.StandardOutput.ReadToEnd(); });
+                    var tErr = System.Threading.Tasks.Task.Run(() => { errBuf = proc.StandardError.ReadToEnd(); });
+
+                    if (!proc.WaitForExit(timeoutMs))
+                    {
+                        try { proc.Kill(); } catch { }
+                        stderr = "Délai d'attente dépassé lors de la désinstallation PowerShell AppX.";
+                        return -1;
+                    }
+                    System.Threading.Tasks.Task.WaitAll(new[] { tOut, tErr }, 3000);
+                    stdout = outBuf;
+                    stderr = errBuf;
+                    return proc.ExitCode;
+                }
+            }
+            catch (Exception ex)
+            {
+                stderr = ex.Message;
+                return -1;
+            }
+        }
+
+        private static bool TryWingetUninstall(string packageId, bool silentMode, List<string> details)
+        {
+            if (string.IsNullOrWhiteSpace(packageId)) return false;
+            try
+            {
+                string wingetExe = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    @"Microsoft\WindowsApps\winget.exe");
+                if (!File.Exists(wingetExe))
+                    return false;
+
+                string args = string.Format(
+                    "uninstall --id \"{0}\" --exact --accept-source-agreements{1}",
+                    packageId.Replace("\"", ""),
+                    silentMode ? " --silent" : "");
+
+                if (details != null)
+                    details.Add("[WinGet officiel] Tentative via : winget " + args);
+
+                var psi = new ProcessStartInfo
+                {
+                    FileName = wingetExe,
+                    Arguments = args,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                using (var proc = Process.Start(psi))
+                {
+                    if (proc == null) return false;
+                    string o = "";
+                    string e = "";
+                    var t1 = System.Threading.Tasks.Task.Run(() => { o = proc.StandardOutput.ReadToEnd(); });
+                    var t2 = System.Threading.Tasks.Task.Run(() => { e = proc.StandardError.ReadToEnd(); });
+                    if (!proc.WaitForExit(90000))
+                    {
+                        try { proc.Kill(); } catch { }
+                        return false;
+                    }
+                    System.Threading.Tasks.Task.WaitAll(new[] { t1, t2 }, 2000);
+                    if (details != null)
+                        details.Add(string.Format("[WinGet officiel] Terminé (Code {0}).", proc.ExitCode));
+                    return proc.ExitCode == 0;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool NeedsElevation(InstalledApp app, string fileName, string arguments)
+        {
+            if (app != null && app.IsHiveLocalMachine) return true;
+            string args = arguments ?? "";
+            if (args.IndexOf("--system-level", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                args.IndexOf("ALLUSERS", StringComparison.OrdinalIgnoreCase) >= 0)
+                return true;
+
+            string fn = fileName ?? "";
+            if (fn.IndexOf("sdbinst.exe", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                fn.IndexOf("dism.exe", StringComparison.OrdinalIgnoreCase) >= 0)
+                return true;
+
+            string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+            string pData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+            if ((!string.IsNullOrWhiteSpace(pf) && fn.StartsWith(pf, StringComparison.OrdinalIgnoreCase)) ||
+                (!string.IsNullOrWhiteSpace(pf86) && fn.StartsWith(pf86, StringComparison.OrdinalIgnoreCase)) ||
+                (!string.IsNullOrWhiteSpace(pData) && fn.StartsWith(pData, StringComparison.OrdinalIgnoreCase)))
+                return true;
+
+            return false;
+        }
+
+        private static bool IsChromiumSetupCommand(string fileName, string arguments)
+        {
+            string exeName = "";
+            try { exeName = Path.GetFileName(fileName ?? ""); } catch { }
+            string args = arguments ?? "";
+            return string.Equals(exeName, "setup.exe", StringComparison.OrdinalIgnoreCase) &&
+                   args.IndexOf("--uninstall", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                   (args.IndexOf("--msedge", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    args.IndexOf("--chrome", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    (fileName ?? "").IndexOf("Edge", StringComparison.OrdinalIgnoreCase) >= 0);
+        }
+
+        public static string ResolveLatestChromiumSetupExe(string setupPath)
+        {
+            if (string.IsNullOrWhiteSpace(setupPath)) return setupPath;
+            if (File.Exists(setupPath)) return setupPath;
+
+            try
+            {
+                // Exemple : C:\Program Files (x86)\Microsoft\Edge\Application\158.0.0.1\Installer\setup.exe
+                string installerDir = Path.GetDirectoryName(setupPath);
+                if (string.IsNullOrWhiteSpace(installerDir)) return setupPath;
+                string versionDir = Path.GetDirectoryName(installerDir);
+                if (string.IsNullOrWhiteSpace(versionDir)) return setupPath;
+                string appDir = Path.GetDirectoryName(versionDir);
+                if (string.IsNullOrWhiteSpace(appDir) || !Directory.Exists(appDir)) return setupPath;
+
+                string exeName = Path.GetFileName(setupPath);
+                var candidates = new List<string>();
+                foreach (var sub in Directory.GetDirectories(appDir))
+                {
+                    string cand = Path.Combine(sub, "Installer", exeName);
+                    if (File.Exists(cand))
+                        candidates.Add(cand);
+                }
+
+                if (candidates.Count > 0)
+                {
+                    // Prendre la version la plus récente par date de dernière écriture / nom
+                    return candidates
+                        .OrderByDescending(c => { try { return File.GetLastWriteTimeUtc(c); } catch { return DateTime.MinValue; } })
+                        .First();
+                }
+            }
+            catch { }
+            return setupPath;
         }
 
         private static void WaitForSpawnedUninstallerProcesses(InstalledApp app, HashSet<int> baselinePids)
@@ -781,6 +1527,7 @@ namespace ClearVestige
                                 pName.IndexOf("setup", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                 pName.IndexOf("install", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                 pName.IndexOf("remove", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                pName.IndexOf("ClickToRun", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                 pName.StartsWith("_iu", StringComparison.OrdinalIgnoreCase) ||
                                 pName.StartsWith("~nsu", StringComparison.OrdinalIgnoreCase) ||
                                 string.Equals(pName, "Au_", StringComparison.OrdinalIgnoreCase) ||
@@ -804,11 +1551,13 @@ namespace ClearVestige
                                 break;
                             }
 
-                            // 3) Nouveau processus nommé explicitement unins*, _iu*, Au_, ~nsu*
+                            // 3) Nouveau processus nommé explicitement unins*, _iu*, Au_, ~nsu*, OneDriveSetup, OfficeClickToRun
                             if (pName.IndexOf("unins", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                 pName.StartsWith("_iu", StringComparison.OrdinalIgnoreCase) ||
                                 pName.StartsWith("~nsu", StringComparison.OrdinalIgnoreCase) ||
-                                string.Equals(pName, "Au_", StringComparison.OrdinalIgnoreCase))
+                                string.Equals(pName, "Au_", StringComparison.OrdinalIgnoreCase) ||
+                                string.Equals(pName, "OneDriveSetup", StringComparison.OrdinalIgnoreCase) ||
+                                string.Equals(pName, "OfficeClickToRun", StringComparison.OrdinalIgnoreCase))
                             {
                                 anyUninstallerRunning = true;
                                 break;
@@ -835,7 +1584,8 @@ namespace ClearVestige
 
         public static void ParseCommandLine(string rawCmd, bool silentMode, bool isMsi, out string fileName, out string arguments)
         {
-            string cmd = rawCmd.Trim();
+            // Toujours développer les variables d'environnement (%SystemRoot%, %ProgramFiles%, %LOCALAPPDATA%, etc.)
+            string cmd = Environment.ExpandEnvironmentVariables((rawCmd ?? "").Trim());
 
             // Cas Windows Installer (MsiExec.exe /I{GUID} -> /X{GUID})
             if (isMsi || cmd.IndexOf("msiexec", StringComparison.OrdinalIgnoreCase) >= 0)
@@ -893,6 +1643,23 @@ namespace ClearVestige
             string exeName = "";
             try { exeName = Path.GetFileName(fileName ?? ""); } catch { }
 
+            // Microsoft Edge / Edge WebView2 / Chromium (setup.exe --uninstall ...)
+            if (string.Equals(exeName, "setup.exe", StringComparison.OrdinalIgnoreCase) &&
+                arguments.IndexOf("--uninstall", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                if (arguments.IndexOf("--force-uninstall", StringComparison.OrdinalIgnoreCase) < 0)
+                    return (arguments + " --force-uninstall").Trim();
+                return arguments;
+            }
+
+            // Microsoft 365 / Office Click-to-Run
+            if (string.Equals(exeName, "OfficeClickToRun.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                if (arguments.IndexOf("DisplayLevel=", StringComparison.OrdinalIgnoreCase) < 0)
+                    return (arguments + " DisplayLevel=False").Trim();
+                return arguments;
+            }
+
             // Inno Setup (unins000.exe, unins001.exe...)
             if (Regex.IsMatch(exeName, @"^unins\d+\.exe$", RegexOptions.IgnoreCase))
             {
@@ -908,6 +1675,15 @@ namespace ClearVestige
                 if (arguments.IndexOf(" -s", StringComparison.OrdinalIgnoreCase) < 0)
                     return (arguments + " -s").Trim();
                 return arguments;
+            }
+
+            // WiX Burn / VC_redist (/uninstall -> /uninstall /quiet /norestart)
+            if (arguments.IndexOf("/uninstall", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                arguments.IndexOf("/quiet", StringComparison.OrdinalIgnoreCase) < 0 &&
+                arguments.IndexOf("/passive", StringComparison.OrdinalIgnoreCase) < 0 &&
+                exeName.IndexOf("OneDriveSetup", StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                return (arguments + " /quiet /norestart").Trim();
             }
 
             // NSIS / Générique si aucun argument silencieux n'est présent

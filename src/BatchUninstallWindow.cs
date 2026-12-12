@@ -36,6 +36,7 @@ namespace ClearVestige
 
         private Button _btnStart;
         private Button _btnCleanSelected;
+        private Button _btnWindowsSettings;
         private Button _btnClose;
         private TextBlock _txtStepStatus;
         private TextBlock _txtSummaryCount;
@@ -328,6 +329,13 @@ namespace ClearVestige
             _btnCleanSelected.Click += async (s, e) => await CleanSelectedLeftoversAsync();
             DockPanel.SetDock(_btnCleanSelected, Dock.Left);
             footer.Children.Add(_btnCleanSelected);
+
+            _btnWindowsSettings = CreateButton("⚙️ Paramètres Windows", "#334155", "#E2E8F0");
+            _btnWindowsSettings.Visibility = Visibility.Collapsed;
+            _btnWindowsSettings.ToolTip = "Ouvrir Paramètres Windows > Applications installées pour les composants protégés";
+            _btnWindowsSettings.Click += (s, e) => UninstallerEngine.OpenWindowsInstalledAppsSettings();
+            DockPanel.SetDock(_btnWindowsSettings, Dock.Left);
+            footer.Children.Add(_btnWindowsSettings);
             Grid.SetRow(footer, 6);
             root.Children.Add(footer);
 
@@ -385,6 +393,9 @@ namespace ClearVestige
 
                 // Étape 2 : désinstallateurs officiels, un par un
                 int index = 0;
+                bool anyBlockedByWindows = false;
+                var resultsByEntry = new Dictionary<BatchAppEntry, UninstallExecutionResult>();
+
                 foreach (var entry in _queue)
                 {
                     index++;
@@ -395,15 +406,16 @@ namespace ClearVestige
                     entry.Status = "Désinstallation en cours...";
                     AppendLog(string.Format("=== [{0}/{1}] {2} ===", index, _queue.Count, app.DisplayName));
 
-                    if (killProcs && !string.IsNullOrWhiteSpace(app.InstallLocation))
+                    if (killProcs)
                     {
                         var procLogs = new List<string>();
-                        string loc = app.InstallLocation;
-                        await Task.Run(() => UninstallerEngine.KillRunningAppProcesses(loc, procLogs));
+                        await Task.Run(() => UninstallerEngine.PrepareAppForUninstall(app, procLogs));
                         foreach (var l in procLogs) AppendLog(l);
                     }
 
-                    bool hasCommand = !string.IsNullOrWhiteSpace(app.UninstallString) || !string.IsNullOrWhiteSpace(app.QuietUninstallString);
+                    bool hasCommand = app.Scope == AppScope.WindowsStore ||
+                                      !string.IsNullOrWhiteSpace(app.UninstallString) ||
+                                      !string.IsNullOrWhiteSpace(app.QuietUninstallString);
                     if (!hasCommand)
                     {
                         entry.Status = "Aucun désinstallateur officiel (résidus seulement)";
@@ -411,16 +423,45 @@ namespace ClearVestige
                     }
                     else
                     {
-                        string uninstMsg = "";
                         bool useSilent = silent && app.HasQuietUninstall;
-                        bool ok = await Task.Run(() => UninstallerEngine.RunOfficialUninstaller(app, useSilent, out uninstMsg));
-                        AppendLog(uninstMsg);
-                        entry.UninstallSucceeded = ok;
-                        entry.Status = ok ? "Désinstallateur terminé" : "Échec / annulé";
-                        if (ok) WasCleanedOrUninstalled = true;
+                        UninstallExecutionResult res = await Task.Run(() => UninstallerEngine.RunOfficialUninstallerDetailed(app, useSilent));
+                        resultsByEntry[entry] = res;
+                        foreach (var d in res.Details) AppendLog(d);
+                        AppendLog(res.StatusMessage);
+
+                        entry.UninstallSucceeded = res.Succeeded;
+                        entry.StillInstalled = res.StillInstalled;
+
+                        if (res.Succeeded)
+                        {
+                            entry.Status = res.RebootRequired ? "Terminé (Redémarrage requis)" : "Désinstallateur terminé";
+                            WasCleanedOrUninstalled = true;
+                        }
+                        else if (res.CancelledByUser)
+                        {
+                            entry.Status = "Annulé par l'utilisateur";
+                        }
+                        else if (res.BlockedByWindowsProtection)
+                        {
+                            anyBlockedByWindows = true;
+                            entry.Status = "Protégé par Windows";
+                        }
+                        else if (res.RequiresAdmin)
+                        {
+                            entry.Status = "Droits Admin requis";
+                        }
+                        else
+                        {
+                            entry.Status = string.Format("Échec (Code {0})", res.ExitCode);
+                        }
                     }
 
                     _progressBar.Value = index;
+                }
+
+                if (anyBlockedByWindows && _btnWindowsSettings != null)
+                {
+                    _btnWindowsSettings.Visibility = Visibility.Visible;
                 }
 
                 // Étape 3 : relire la liste des applications réellement encore installées
@@ -436,14 +477,34 @@ namespace ClearVestige
                 {
                     index++;
                     var app = entry.App;
-                    bool hadCommand = !string.IsNullOrWhiteSpace(app.UninstallString) || !string.IsNullOrWhiteSpace(app.QuietUninstallString);
-                    entry.StillInstalled = hadCommand && !string.IsNullOrWhiteSpace(app.Id) && stillIds.Contains(app.Id);
+                    bool hadCommand = app.Scope == AppScope.WindowsStore ||
+                                      !string.IsNullOrWhiteSpace(app.UninstallString) ||
+                                      !string.IsNullOrWhiteSpace(app.QuietUninstallString);
+
+                    UninstallExecutionResult execRes = null;
+                    resultsByEntry.TryGetValue(entry, out execRes);
+
+                    if (hadCommand)
+                    {
+                        bool presentInScan = !string.IsNullOrWhiteSpace(app.Id) && stillIds.Contains(app.Id);
+                        entry.StillInstalled = (execRes != null && execRes.StillInstalled) || presentInScan;
+                    }
 
                     if (entry.StillInstalled)
                     {
-                        entry.Status = "Toujours installée — résidus non analysés";
+                        if (execRes != null && execRes.BlockedByWindowsProtection)
+                            entry.Status = "Protégé par Windows — non supprimée";
+                        else if (execRes != null && execRes.RequiresAdmin)
+                            entry.Status = "Droits Admin requis — non supprimée";
+                        else if (execRes != null && execRes.CancelledByUser)
+                            entry.Status = "Annulé — toujours installée";
+                        else
+                            entry.Status = "Toujours installée — résidus non analysés";
+
                         entry.LeftoversLabel = "—";
-                        AppendLog(string.Format("{0} est toujours installée (désinstallation annulée ?) : ses fichiers sont conservés par sécurité.", app.DisplayName));
+                        AppendLog(string.Format("{0} est toujours installée ({1}) : ses fichiers sont conservés par sécurité.",
+                            app.DisplayName,
+                            execRes != null && !string.IsNullOrWhiteSpace(execRes.StatusMessage) ? execRes.StatusMessage : "non désinstallée"));
                         continue;
                     }
 

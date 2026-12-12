@@ -32,6 +32,7 @@ namespace ClearVestige
 
         private Button _btnRunOfficialAndScan;
         private Button _btnScanOnly;
+        private Button _btnWindowsSettings;
         private Button _btnCleanSelected;
         private TextBlock _txtStepStatus;
         private TextBlock _txtSummaryCount;
@@ -108,7 +109,7 @@ namespace ClearVestige
             });
             titleRow.Children.Add(new Border
             {
-                Background = BrushFromHex("#3B82F6"),
+                Background = _app.IsNoRemove ? BrushFromHex("#92400E") : BrushFromHex("#3B82F6"),
                 CornerRadius = new CornerRadius(4),
                 Padding = new Thickness(8, 2, 8, 2),
                 Margin = new Thickness(12, 2, 0, 2),
@@ -121,6 +122,26 @@ namespace ClearVestige
                     Foreground = Brushes.White
                 }
             });
+            if (_app.IsNoRemove)
+            {
+                titleRow.Children.Add(new Border
+                {
+                    Background = BrushFromHex("#7F1D1D"),
+                    BorderBrush = BrushFromHex("#EF4444"),
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(4),
+                    Padding = new Thickness(8, 2, 8, 2),
+                    Margin = new Thickness(8, 2, 0, 2),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Child = new TextBlock
+                    {
+                        Text = Loc.T("⚠️ Protégé par Windows", "⚠️ Windows Protected"),
+                        FontSize = 11,
+                        FontWeight = FontWeights.SemiBold,
+                        Foreground = BrushFromHex("#FECACA")
+                    }
+                });
+            }
             headerStack.Children.Add(titleRow);
 
             var detailsText = new TextBlock
@@ -229,6 +250,7 @@ namespace ClearVestige
             var stepGrid = new Grid();
             stepGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             stepGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            stepGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             stepGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
             _btnRunOfficialAndScan = CreateButton(
@@ -244,6 +266,16 @@ namespace ClearVestige
             Grid.SetColumn(_btnScanOnly, 1);
             stepGrid.Children.Add(_btnScanOnly);
 
+            _btnWindowsSettings = CreateButton("⚙️ Paramètres Windows", "#334155", "#E2E8F0");
+            _btnWindowsSettings.Margin = new Thickness(10, 0, 0, 0);
+            _btnWindowsSettings.ToolTip = "Ouvrir Paramètres Windows > Applications installées (méthode officielle pour les composants intégrés comme Edge)";
+            _btnWindowsSettings.Visibility = (_app.IsNoRemove || UninstallerEngine.IsMicrosoftEdgeBrowser(_app) || _app.Scope == AppScope.WindowsStore)
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+            _btnWindowsSettings.Click += (s, e) => UninstallerEngine.OpenWindowsInstalledAppsSettings();
+            Grid.SetColumn(_btnWindowsSettings, 2);
+            stepGrid.Children.Add(_btnWindowsSettings);
+
             var statusStack = new StackPanel
             {
                 VerticalAlignment = VerticalAlignment.Center,
@@ -251,10 +283,13 @@ namespace ClearVestige
             };
             _txtStepStatus = new TextBlock
             {
-                Text = "Prêt. Cliquez sur le bouton 1 pour désinstaller puis scanner les résidus.",
-                Foreground = BrushFromHex("#38BDF8"),
+                Text = _app.IsNoRemove
+                    ? "Attention : ce composant est marqué protégé par Windows (NoRemove / NonRemovable)."
+                    : "Prêt. Cliquez sur le bouton 1 pour désinstaller puis scanner les résidus.",
+                Foreground = _app.IsNoRemove ? BrushFromHex("#FBBF24") : BrushFromHex("#38BDF8"),
                 FontWeight = FontWeights.SemiBold,
-                FontSize = 12.5
+                FontSize = 12.5,
+                TextWrapping = TextWrapping.Wrap
             };
             _progressBar = new ProgressBar
             {
@@ -267,7 +302,7 @@ namespace ClearVestige
             };
             statusStack.Children.Add(_txtStepStatus);
             statusStack.Children.Add(_progressBar);
-            Grid.SetColumn(statusStack, 2);
+            Grid.SetColumn(statusStack, 3);
             stepGrid.Children.Add(statusStack);
 
             stepBorder.Child = stepGrid;
@@ -408,30 +443,67 @@ namespace ClearVestige
                     AppendLog(restoreMsg);
                 }
 
-                // Étape B : Arrêt des processus actifs de l'application
-                if (killProcs && !string.IsNullOrWhiteSpace(_app.InstallLocation))
+                // Étape B : Arrêt des processus actifs de l'application (y compris compagnons Edge / OneDrive / Store)
+                if (killProcs)
                 {
                     _txtStepStatus.Text = "Vérification et arrêt des processus actifs de l'application...";
                     var procLogs = new List<string>();
-                    int killed = await Task.Run(() => UninstallerEngine.KillRunningAppProcesses(_app.InstallLocation, procLogs));
+                    int killed = await Task.Run(() => UninstallerEngine.PrepareAppForUninstall(_app, procLogs));
                     foreach (var l in procLogs) AppendLog(l);
                     if (killed > 0)
                         AppendLog(string.Format("{0} processus actif(s) arrêté(s).", killed));
                 }
 
-                // Étape C : Désinstallateur officiel
+                // Étape C : Désinstallateur officiel (avec prise en charge Edge, Store AppX, élévation UAC et vérification réelle)
                 if (runOfficialUninstaller)
                 {
+                    _txtStepStatus.Foreground = BrushFromHex("#38BDF8");
                     _txtStepStatus.Text = "Exécution du désinstallateur officiel en cours (veuillez suivre ses instructions)...";
                     AppendLog("Lancement de la commande : " + (_preferSilent && !string.IsNullOrWhiteSpace(_app.QuietUninstallString) ? _app.QuietUninstallString : _app.UninstallString));
 
-                    string uninstMsg = "";
-                    bool ok = await Task.Run(() => UninstallerEngine.RunOfficialUninstaller(_app, _preferSilent, out uninstMsg));
-                    AppendLog(uninstMsg);
-                    if (ok) WasCleanedOrUninstalled = true;
+                    UninstallExecutionResult uninstRes = await Task.Run(() => UninstallerEngine.RunOfficialUninstallerDetailed(_app, _preferSilent));
+                    foreach (var detail in uninstRes.Details)
+                        AppendLog(detail);
+                    AppendLog(uninstRes.StatusMessage);
+
+                    if (uninstRes.Succeeded)
+                    {
+                        WasCleanedOrUninstalled = true;
+                        if (uninstRes.RebootRequired)
+                        {
+                            _txtStepStatus.Foreground = BrushFromHex("#FBBF24");
+                            AppendLog("[Info] Un redémarrage Windows est recommandé pour finaliser la désinstallation.");
+                        }
+                    }
+                    else
+                    {
+                        _txtStepStatus.Foreground = uninstRes.CancelledByUser ? BrushFromHex("#FBBF24") : BrushFromHex("#F87171");
+                        _txtStepStatus.Text = uninstRes.StatusMessage;
+
+                        if (uninstRes.BlockedByWindowsProtection)
+                        {
+                            _btnWindowsSettings.Visibility = Visibility.Visible;
+                            AppendLog("[Conseil] Ce composant est protégé ou géré par Windows. Cliquez sur « ⚙️ Paramètres Windows » pour le gérer nativement dans Windows.");
+                        }
+                        if (uninstRes.RequiresAdmin && !UninstallerEngine.IsRunningAsAdmin())
+                        {
+                            AppendLog("[Conseil] Relancez ClearVestige en mode Administrateur (bouton ⚡ MODE ADMIN dans la barre de titre) puis réessayez.");
+                        }
+
+                        // Par sécurité : si la désinstallation officielle a échoué / été annulée et que l'application est toujours installée,
+                        // ne pas présélectionner automatiquement ses fichiers actifs pour suppression !
+                        if (uninstRes.StillInstalled)
+                        {
+                            _leftovers.Clear();
+                            UpdateSelectionCounters();
+                            AppendLog("Par sécurité, aucun résidu n'a été présélectionné car l'application est toujours installée.");
+                            return;
+                        }
+                    }
                 }
 
                 // Étape D : Scan approfondi des résidus
+                _txtStepStatus.Foreground = BrushFromHex("#38BDF8");
                 _txtStepStatus.Text = "Analyse approfondie des fichiers, dossiers et clés de registre résiduels...";
                 AppendLog(string.Format("Démarrage du scan des résidus (Mode : {0})...", depth));
 
